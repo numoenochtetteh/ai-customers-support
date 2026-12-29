@@ -1,27 +1,76 @@
 import psycopg
+from contextlib import contextmanager
+from contextvars import ContextVar
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from app.config import settings
 
 
-def connect() -> psycopg.Connection:
-    return psycopg.connect(settings.database_url, autocommit=True, row_factory=dict_row)
+_claim_connection = ContextVar('claim_connection', default=None)
+
+
+@contextmanager
+def connect():
+    existing = _claim_connection.get()
+    if existing is not None:
+        # Never reconnect inside a claim: loss of the session means loss of its lock.
+        yield existing
+    else:
+        with psycopg.connect(settings.database_url, autocommit=True, row_factory=dict_row) as conn:
+            yield conn
+
+
+@contextmanager
+def claim_event(gmail_message_id: str):
+    """Session lock survives long AI waits and is released on worker disconnect.
+
+    Unlike a time lease, a healthy slow worker cannot be stolen by another poll.
+    All writes and the pre-send state transition use the same locked session.
+    """
+    with connect() as conn:
+        locked = conn.execute(
+            'select pg_try_advisory_lock(hashtextextended(%s, 0)) as locked',
+            (gmail_message_id,),
+        ).fetchone()['locked']
+        if not locked:
+            yield None
+            return
+        token = _claim_connection.set(conn)
+        try:
+            yield start_event(gmail_message_id)
+        finally:
+            _claim_connection.reset(token)
+            if not conn.closed:
+                conn.execute('select pg_advisory_unlock(hashtextextended(%s, 0))', (gmail_message_id,))
 
 
 def start_event(gmail_message_id: str) -> dict | None:
-    """Claim a message. Returns None when it is already handled or in progress."""
+    """Start/recover an attempt under claim_event's session lock.
+
+    Terminal/exhausted rows are returned with _claimed=False for reconciliation.
+    """
     with connect() as conn:
-        return conn.execute(
+        event = conn.execute(
             """
             insert into events (gmail_message_id) values (%s)
             on conflict (gmail_message_id) do update
               set attempts = events.attempts + 1, status = 'processing', error = null
-              where events.status = 'failed'
-            returning id, attempts
+              where events.status in ('failed', 'processing')
+                and events.attempts < %s and not events.review_required
+            returning *
             """,
-            (gmail_message_id,),
+            (gmail_message_id, settings.processing_max_attempts),
         ).fetchone()
+        if event:
+            event['_claimed'] = True
+            return event
+        event = conn.execute(
+            'select * from events where gmail_message_id = %s', (gmail_message_id,)
+        ).fetchone()
+        if event:
+            event['_claimed'] = False
+        return event
 
 
 def finish_event(event_id: int, status: str, result: dict) -> None:
@@ -32,12 +81,38 @@ def finish_event(event_id: int, status: str, result: dict) -> None:
         )
 
 
-def fail_event(event_id: int, error: str) -> None:
+def fail_event(event_id: int, error: str, review_required: bool = False) -> None:
     with connect() as conn:
         conn.execute(
-            "update events set status = 'failed', error = %s where id = %s",
-            (error, event_id),
+            "update events set status = 'failed', error = %s, review_required = %s where id = %s",
+            (error, review_required, event_id),
         )
+
+
+def prepare_reply(event_id: int, decision: dict) -> None:
+    with connect() as conn:
+        conn.execute("update events set reply_state = 'prepared', reply_decision = %s where id = %s",
+                     (Jsonb(decision), event_id))
+
+
+def mark_sending(event_id: int) -> None:
+    with connect() as conn:
+        conn.execute("update events set reply_state = 'sending' where id = %s", (event_id,))
+
+
+def mark_sent(event_id: int, gmail_message_id: str) -> None:
+    with connect() as conn:
+        conn.execute("update events set reply_state = 'sent', sent_message_id = %s where id = %s",
+                     (gmail_message_id, event_id))
+
+
+def recovery_message_ids(limit: int = 100) -> list[str]:
+    with connect() as conn:
+        return [row['gmail_message_id'] for row in conn.execute(
+            """select gmail_message_id from events
+               where status in ('processing', 'failed') and not review_required
+               order by id limit %s""", (limit,),
+        ).fetchall()]
 
 
 def upsert_ticket(gmail_thread_id: str, customer_email: str, subject: str) -> int:

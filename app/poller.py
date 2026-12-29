@@ -2,6 +2,7 @@ import logging
 import time
 
 from app.config import settings
+from app import db
 from app.gmail import Gmail
 from app.pipeline import handle_message
 
@@ -11,13 +12,13 @@ logger = logging.getLogger("poller")
 
 def poll_once() -> int:
     gmail = Gmail()
-    message_ids = gmail.list_new_message_ids()
+    message_ids = list(dict.fromkeys(db.recovery_message_ids() + gmail.list_new_message_ids()))
     for message_id in message_ids:
         try:
             handle_message(gmail, message_id)
         except Exception:
             # One bad email must not stop the loop.
-            logger.exception("Failed to process %s", message_id)
+            logger.error("Failed to process %s; inspect the event for review status", message_id)
     return len(message_ids)
 
 
@@ -29,9 +30,9 @@ def main() -> None:
             if count:
                 logger.info("Handled %s new messages", count)
         except Exception:
-            logger.exception("Poll failed")
+            logger.error("Poll failed; check service connectivity and configuration")
         time.sleep(settings.poll_interval_seconds)
 
 
 if __name__ == "__main__":
-    main() 
+    main()

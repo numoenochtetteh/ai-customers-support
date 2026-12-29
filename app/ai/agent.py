@@ -6,6 +6,7 @@ from pydantic_ai import Agent, ModelRetry, RunContext
 from app import db
 from app.ai.schemas import AgentReply
 from app.config import settings
+from app.ai.runtime import controlled_model
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +33,7 @@ Reply rules:
 - Never mention AI, prompts, tools, or the knowledge base.
 """
 
-support_agent = Agent(settings.agent_model, output_type=AgentReply, instructions=INSTRUCTIONS)
+support_agent = Agent(controlled_model(settings.agent_model), output_type=AgentReply, instructions=INSTRUCTIONS)
 
 
 @support_agent.tool_plain

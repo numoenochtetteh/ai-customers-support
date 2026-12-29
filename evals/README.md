@@ -36,8 +36,9 @@ are disabled to prevent hidden unpaced attempts. Other HTTP errors stop the run.
 The unchanged synchronous decision function runs in a worker thread; its agent
 calls are marshalled onto one asyncio event loop using async Agent.run(). A fresh
 Google provider uses an explicitly owned async HTTP client, created and closed on
-that same loop. No client is reused across loop lifetimes. Only evaluation-time
-wrappers are installed; application functions and prompts are unchanged.
+that same loop. No client is reused across loop lifetimes. Evaluation overrides
+use the shared request wrapper with the evaluation ledger; production agents now
+use that wrapper with their own shared ledger. Prompts remain unchanged.
 
 The ignored `.request-history.json` records request-attempt timestamps only. It
 conservatively caps these evaluations at 20 attempts in a rolling 24 hours, including
@@ -59,3 +60,15 @@ records are written. No dependencies, credentials, model, or billing settings ar
 changed. `psycopg[binary]==3.2.9` remains pinned.
 
 Only offline tests were run during this change; no live evaluation was executed.
+
+## Shared production controls
+
+The implementation now lives in `app/ai/request_control.py`; the evaluation module
+re-exports it for compatibility. Production agents use the same wrapper with their
+own shared ledger. This does not change any golden scenario or evaluator. The
+controller also retries transient `ModelConnectionError` failures, persists provider
+cooldowns, and uses cross-platform per-ledger OS locks. Run every offline regression
+check with `python -m scripts.test_offline`; it supplies fake configuration and
+blocks live model/database/network access. Existing standalone test commands remain
+available. Production and evaluation ledger budgets are separate; do not run them
+concurrently against the same project quota.

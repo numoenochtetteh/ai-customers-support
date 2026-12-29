@@ -48,8 +48,9 @@ Interactive outputs if they contain private questions or knowledge-base content.
 Run one experiment at a time in a dedicated kernel: the temporary instrumentation
 is process-wide and is restored on completion or error. Playground-only limits
 allow up to eight model requests and twelve tool calls per agent run, with a
-60-second per-request timeout and no transport retries. A quota, connection, or
-validation error stops the cell; `trace` is cleared before each attempt. Production
-prompts, tools, schemas, validators, model settings and decision logic are unchanged.
+60-second per-request timeout. The agents now also use the shared production
+request gate and bounded transport retry policy documented in the root README.
+Quota exhaustion or exhausted retries stop the cell; `trace` is cleared before
+each attempt. Prompts, tools, schemas, validators and decision logic are unchanged.
 
 No live AI requests or database queries were executed during playground setup.

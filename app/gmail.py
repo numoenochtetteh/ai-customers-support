@@ -1,10 +1,12 @@
 import base64
+import hashlib
 from email.message import EmailMessage
 
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
 from app.config import settings
+from app.guards import reply_recipient
 
 SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
 PROCESSED_LABEL = "ai-processed"
@@ -38,7 +40,7 @@ class Gmail:
     def list_new_message_ids(self, max_results: int = 10) -> list[str]:
         response = self.users.messages().list(
             userId="me",
-            q=f"in:inbox -label:{PROCESSED_LABEL}",
+            q=f"in:inbox -label:{PROCESSED_LABEL} -label:{ESCALATED_LABEL}",
             maxResults=max_results,
         ).execute()
         return [message["id"] for message in response.get("messages", [])]
@@ -62,7 +64,8 @@ class Gmail:
         headers = get_headers(message)
         subject = headers.get("subject", "")
         reply = EmailMessage()
-        reply["To"] = headers.get("reply-to") or headers["from"]
+        reply["To"] = reply_recipient(headers)
+        reply["Message-ID"] = reply_message_id(message['id'])
         reply["Subject"] = subject if subject.lower().startswith("re:") else f"Re: {subject}"
         reply["In-Reply-To"] = headers["message-id"]
         reply["References"] = f"{headers.get('references', '')} {headers['message-id']}".strip()
@@ -70,11 +73,36 @@ class Gmail:
         raw = base64.urlsafe_b64encode(reply.as_bytes()).decode()
         return self.users.messages().send(
             userId="me", body={"raw": raw, "threadId": message["threadId"]}
-        ).execute()
+        ).execute(num_retries=0)
 
 
 def get_headers(message: dict) -> dict[str, str]:
-    return {h["name"].lower(): h["value"] for h in message["payload"].get("headers", [])}
+    headers = {}
+    for header in message['payload'].get('headers', []):
+        name = header['name'].lower()
+        if name in headers and name in {'from', 'reply-to', 'message-id', 'to', 'cc', 'bcc'}:
+            from app.guards import UnsafeAddress
+            raise UnsafeAddress('Duplicate routing header')
+        headers[name] = header['value']
+    return headers
+
+
+def reply_message_id(message_id: str) -> str:
+    digest = hashlib.sha256(message_id.encode()).hexdigest()
+    return f'<support-{digest}@automation.invalid>'
+
+
+def find_sent_reply(thread: dict, message: dict) -> dict | None:
+    """Positive evidence only: Sent mail linked to this exact inbound message."""
+    original = get_headers(message).get('message-id')
+    for item in thread.get('messages', []):
+        if 'SENT' not in item.get('labelIds', []):
+            continue
+        headers = get_headers(item)
+        if (headers.get('message-id') == reply_message_id(message['id']) or
+                (original and headers.get('in-reply-to', '').strip() == original.strip())):
+            return item
+    return None
 
 
 def get_body(message: dict) -> str:
